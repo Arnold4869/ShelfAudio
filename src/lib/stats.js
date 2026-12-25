@@ -10,6 +10,8 @@
  *  - 按 30 分钟粒度切片存储，而不是每 N 秒写一条：否则一天会有上千条记录，
  *    JSON 存储会越来越大、设置页也会变慢。同一天同一本书同半小时合并成一条。
  *  - 只保留最近 KEEP_DAYS 天，自动清理，避免无限增长。
+ *  - 跨天 / 后台挂起：一次结算最多认 MAX_GAP 秒，且按本地零点拆分归属日期，
+ *    绝不把昨晚定时器被挂起的整段时间算进「今天」的家长配额。
  *
  * 记录结构：{ d: 'YYYY-MM-DD', b: 'bookId', t: '书名', s: 起始时间戳, sec: 秒数 }
  * 取"上午/下午"时用 s（该片段起始时刻）判断，而不是 d，所以要存时间戳。
@@ -19,15 +21,43 @@ import { store, CONFIG_KEYS } from './store.js'
 const KEEP_DAYS = 60          // 只留最近 60 天
 const FLUSH_MS = 30000        // 每 30 秒结算一次
 const SLOT_MS = 30 * 60 * 1000 // 同类记录合并到 30 分钟一档
+// 单次结算最多认 30 分钟：后台 WebView 定时器被系统挂起后，JS 无法证明挂起期间
+// 一直在播，不能把整段Gap（尤其跨过零点）算进恢复当天的时长配额。
+const MAX_GAP = 30 * 60
+// 未落盘盲区上限（FLUSH_MS + 一点余量）：只给家长 quota 闸门兜底，
+// 绝不让陈旧的 cur 残留顶掉一整天的额度。
+const PENDING_MAX_SEC = 60
 
 let cache = null              // 记录数组（内存副本）
-let cur = null                // 正在累积的播放：{ bookId, title, sec, lastAt }
+let cur = null                // 正在累积的播放：{ bookId, title, lastAt }
 let timer = null
+let queue = Promise.resolve() // 串行队列：startListening/stopListening/tick 不交错
 
 function todayKey(ts = Date.now()) {
   const d = new Date(ts)
   const p = n => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/** 本地当天 0 点的时间戳（零点切分用，不能用 UTC） */
+function startOfToday(ts = Date.now()) {
+  const d = new Date(ts)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
+/** 本地下一个 0 点（用 setHours(24) 而不是 +86400000，夏令时也对） */
+function nextMidnight(ts) {
+  const d = new Date(ts)
+  d.setHours(24, 0, 0, 0)
+  return d.getTime()
+}
+
+/** 串行执行：即使前一个任务失败，后一个也必须跑（尤其 cur 的清理） */
+function enqueue(fn) {
+  const next = queue.then(fn, fn)
+  queue = next.catch(() => {})
+  return next
 }
 
 async function load() {
@@ -44,15 +74,21 @@ async function save() {
   await store.setJSON(CONFIG_KEYS.listeningLog, cache)
 }
 
-/** 把一段秒数记到当前播放的书上（按 30 分钟档合并） */
-async function addSeconds(sec) {
-  if (!cur || !(sec > 0)) return
+/** 把一段秒数记到当前播放的书上（按 30 分钟档合并，日期取片段起始时刻） */
+async function addSeconds(sec, at = cur?.lastAt) {
+  if (!cur || !(sec > 0) || at == null) return
   const list = await load()
-  const slot = Math.floor(cur.lastAt / SLOT_MS) * SLOT_MS
+  const slot = Math.floor(at / SLOT_MS) * SLOT_MS
   // 同一天、同一本书、同一半小时候的档 → 累加，不再新增记录
   const hit = list.find(r => r.b === cur.bookId && Math.floor(r.s / SLOT_MS) * SLOT_MS === slot)
   if (hit) hit.sec += sec
-  else list.push({ d: todayKey(cur.lastAt), b: cur.bookId, t: cur.title, s: cur.lastAt, sec })
+  else list.push({ d: todayKey(at), b: cur.bookId, t: cur.title, s: at, sec })
+}
+
+/** 只结算当前 cur，不进队列（调用方必须持有队列） */
+async function flushUnlocked() {
+  if (!cur) return
+  try { await tick() } catch (_) { }
 }
 
 /**
@@ -60,65 +96,67 @@ async function addSeconds(sec) {
  * @param {string} bookId
  * @param {string} title 书名（统计只到作品粒度，不记章节）
  */
-export async function startListening(bookId, title) {
-  if (!bookId) return
-  // onState 在播放中会被反复调用（每次状态事件）。同一本书继续播时直接返回：
-  // 既不要重建 record（会重复写盘），也不要动 lastAt ——
-  // lastAt 是 tick 计算 delta 的基准，一改就会把基准推后，时长永远累积不上。
-  if (cur && cur.bookId === bookId) return
-  await flush()
-  cur = { bookId, title: title || '未命名', sec: 0, lastAt: Date.now() }
-  if (timer) clearInterval(timer)
-  timer = setInterval(() => { tick().catch(() => {}) }, FLUSH_MS)
-  await tick()   // 立刻落一条，避免刚开始听就退出的情况丢数据
+export function startListening(bookId, title) {
+  if (!bookId) return Promise.resolve()
+  return enqueue(async () => {
+    // onState 在播放中会被反复调用（每次状态事件）。同一本书继续播时直接返回：
+    // 既不要重建 record（会重复写盘），也不要动 lastAt ——
+    // lastAt 是 tick 计算 delta 的基准，一改就会把基准推后，时长永远累积不上。
+    if (cur && cur.bookId === bookId) return
+    await flushUnlocked()
+    cur = { bookId, title: title || '未命名', lastAt: Date.now() }
+    if (timer) clearInterval(timer)
+    timer = setInterval(() => { enqueue(() => tick()).catch(() => {}) }, FLUSH_MS)
+    await tick()   // 立刻落一条（0 秒不写盘，建立计时基准）
+  })
 }
 
-/** 累加自上次以来的秒数并落盘 */
+/** 累加自上次以来的秒数并落盘（按本地零点拆分，每段归各自日期） */
 async function tick() {
   if (!cur) return
   const now = Date.now()
-  const delta = (now - cur.lastAt) / 1000
+  const from = cur.lastAt
   cur.lastAt = now
-  // 后台播放：iOS/Android 切后台后 JS 定时器会被挂起，回前台时 delta 是一大段
-  // （孩子锁屏听书就属于这种）。这段时间**应该计入**，否则会大幅少算。
-  // 上限设 MAX_GAP 是为了防止极端情况（比如定时器被系统延迟很久）把时长算爆。
-  // 暂停时会走 stopListening()，cur 已清空，所以"暂停着放一夜"不会被算进来。
-  if (delta > 0) {
-    // 2026-10-10 审计修：MAX_GAP=30 分钟把「锁屏连播超 30 分钟」的部分全部漏记
-    // （孩子整晚锁屏听书是最常见场景）。上限提高到 12 小时 —— 防的只是
-    // 定时器被系统延迟的极端值，真实后台播放的整段时长应该计入。
-    // 暂停时会走 stopListening()，cur 已清空，"暂停着放一夜"不会被算进来。
-    const MAX_GAP = 12 * 3600
-    cur.sec += Math.min(delta, MAX_GAP)
-  }
-  // 只落 ≥1 秒的量：否则每次开始播放都会写一条 sec≈0.0001 的垃圾记录
-  // （统计页会显示成「0 秒」，很难看也污染列表）
-  if (cur.sec >= 1) {
-    await addSeconds(cur.sec)
-    cur.sec = 0
-    await save()
+  // 从上次结算起只认 MAX_GAP 秒；超出说明 JS 定时器被系统挂起，挂起时长不算收听。
+  // 锚点是 from（上次确认在播的时刻）而不是 now：这样隔夜挂起后回前台，
+  // 补认的也是昨晚那一段，绝不会把今天的时段算成收听、砸掉次日配额。
+  // 再按零点切段：跨夜时昨天的部分归昨天，今天的部分归今天。
+  const creditedTo = Math.min(now, from + MAX_GAP * 1000)
+  let segStart = from
+  while (segStart < creditedTo) {
+    const segEnd = Math.min(creditedTo, nextMidnight(segStart))
+    const sec = (segEnd - segStart) / 1000
+    if (sec > 0) {
+      await addSeconds(sec, segStart)
+      await save()
+    }
+    segStart = segEnd
   }
 }
 
-/** 暂停/停止播放时结算 */
-export async function stopListening() {
-  if (timer) { clearInterval(timer); timer = null }
-  try { await tick() } catch (_) { }
-  cur = null
+/** 暂停/停止播放时结算（即使在途 tick 抛错也必须清空 cur） */
+export function stopListening() {
+  return enqueue(async () => {
+    if (timer) { clearInterval(timer); timer = null }
+    try { await tick() } catch (_) { }
+    cur = null
+  })
 }
 
 /** 正在累积但还没落盘的秒数（30s flush 周期内的盲区）。家长 quota 闸门用 */
 export function pendingSeconds() {
   if (!cur) return 0
-  // 只算真实在播的：从上次 tick 基准到现在（暂停时 stopListening 已清 cur）
-  const delta = (Date.now() - cur.lastAt) / 1000
-  return Math.max(0, Math.min(cur.sec + (Number.isFinite(delta) ? delta : 0), 1800))
+  const now = Date.now()
+  // 与 tick 同口径：锚定 cur.lastAt、只认 MAX_GAP 内、不跨零点，
+  // 且不超过一个 flush 周期多一点的余量
+  const to = Math.min(now, cur.lastAt + MAX_GAP * 1000)
+  const from = Math.max(cur.lastAt, startOfToday(now))
+  return Math.max(0, Math.min((to - from) / 1000, PENDING_MAX_SEC))
 }
 
 /** 切换作品时用（内部会先结算上一本） */
-export async function flush() {
-  if (!cur) return
-  try { await tick() } catch (_) { }
+export function flush() {
+  return enqueue(() => flushUnlocked())
 }
 
 // ---------------- 查询 ----------------
@@ -171,9 +209,13 @@ export async function daysWithRecords() {
 }
 
 /** 清空全部统计（设置页提供） */
-export async function clearAll() {
-  cache = []
-  await store.setJSON(CONFIG_KEYS.listeningLog, [])
+export function clearAll() {
+  return enqueue(async () => {
+    cache = []
+    if (timer) { clearInterval(timer); timer = null }
+    cur = null
+    await store.setJSON(CONFIG_KEYS.listeningLog, [])
+  })
 }
 
 /** 把秒数格式化成「1 小时 23 分」 */

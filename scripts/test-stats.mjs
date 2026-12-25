@@ -49,7 +49,7 @@ let src = readFileSync(path.join(ROOT, 'src/lib/stats.js'), 'utf8')
 src = src.replace(/import\s*\{[^}]*\}\s*from\s*'\.\/store\.js'/, '')
 src = src.replace(/import\s*\{[^}]*\}\s*from\s*'\.\/haptics\.js'/, '')
 src = src.replace(/^export /gm, '')
-src = `${src}\nreturn { startListening, stopListening, flush, dayRecords, summaryByBook, summaryByPeriod, periodOf, fmtDuration, fmtClock, todayKey, daysWithRecords, clearAll, __setStore: (s) => { store = s }, __setKeys: (k) => { CONFIG_KEYS = k } }`
+src = `${src}\nreturn { startListening, stopListening, flush, pendingSeconds, dayRecords, summaryByBook, summaryByPeriod, periodOf, fmtDuration, fmtClock, todayKey, daysWithRecords, clearAll, __setStore: (s) => { store = s }, __setKeys: (k) => { CONFIG_KEYS = k } }`
 
 const factory = new Function('store', 'CONFIG_KEYS', src)
 const S = factory(fakeStore, CONFIG_KEYS)
@@ -198,6 +198,45 @@ async function run() {
   let threw = false
   try { await S.stopListening(); await S.flush() } catch (_) { threw = true }
   ok("空状态 stop/flush 不抛错", !threw)
+
+  console.log("\n=== 10. 跨夜 / 后台挂起（次日配额不得被昨夜残留打满）===")
+  // 模拟 WebView 定时器被系统挂起：期间不触发 tick，但进程不退出、cur 仍在
+  const suspend = (ms) => {
+    const saved = intervals
+    intervals = []
+    NOW += ms
+    intervals = saved
+  }
+  await reset()
+  NOW = at(20, 0)                       // 第一天 20:00 开始听
+  await S.startListening('b', '书')
+  suspend(30 * 60000)                   // 听了 30 分钟，定时器全程没跑
+  const pendingYest = S.pendingSeconds()
+  suspend(12 * 3600000)                 // 次日 08:30 才回前台（中间跨过零点）
+  ok("跨夜后 pendingSeconds 不顶满 1800 秒", S.pendingSeconds() <= 60,
+     String(S.pendingSeconds()))
+  ok("昨日 pending 本身受 flush 周期约束", pendingYest <= 60, String(pendingYest))
+  await S.flush()                       // 回前台后第一次结算
+  const todayRecs = await S.dayRecords()
+  const yestRecs = await S.dayRecords('2026-09-12')
+  ok("次日不产生虚假收听记录", todayRecs.length === 0, JSON.stringify(todayRecs))
+  ok("昨夜挂起最多只认 30 分钟且归昨天", yestRecs.reduce((s, r) => s + r.sec, 0) <= 1800,
+     JSON.stringify(yestRecs))
+  await S.stopListening()
+
+  console.log("\n=== 11. 连续跨零点按自然日切分 ===")
+  await reset()
+  NOW = at(23, 45)
+  await S.startListening('b', '书')
+  suspend(29 * 60000)                   // 次日 00:14，挂起 29 分钟横跨零点
+  await S.flush()
+  const d11 = await S.dayRecords('2026-09-12')
+  const d12 = await S.dayRecords('2026-09-13')
+  const sum11 = d11.reduce((s, r) => s + r.sec, 0)
+  const sum12 = d12.reduce((s, r) => s + r.sec, 0)
+  ok("昨天分到约 15 分钟", sum11 >= 890 && sum11 <= 910, String(sum11))
+  ok("今天分到约 14 分钟", sum12 >= 830 && sum12 <= 850, String(sum12))
+  await S.stopListening()
 
   // 还原
   Date.now = realNow

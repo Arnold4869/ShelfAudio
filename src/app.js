@@ -17,7 +17,7 @@ import { renderSearch } from './views/search.js'
 import { renderSettings } from './views/settings.js'
 import { renderAbout } from './views/about.js'
 import { openVoiceOverlay } from './lib/voice-ui.js'
-import { startListening, stopListening } from './lib/stats.js'
+import { startListening, stopListening, flush, todayKey } from './lib/stats.js'
 import { playbackGate, volumeCap } from './lib/parental.js'
 import { onTrackCompleted, clearTrackSleepOnBookEnd } from './lib/sleep.js'
 import { localTrackUriLazy } from './lib/offline.js'
@@ -235,10 +235,12 @@ export function requireParentPin() {
     input.value = ''
     err.textContent = ''
     lock.classList.remove('hidden')
+    lock.dataset.day = todayKey()   // 跨天回前台时自动撤掉昨天的等待（见 onAppResume）
     setTimeout(() => input.focus(), 80)
 
     const cleanup = () => {
       lock.classList.add('hidden')
+      delete lock.dataset.day
       $('#lockOk').onclick = null; $('#lockCancel').onclick = null
       input.onkeydown = null
     }
@@ -839,6 +841,11 @@ async function boot() {
   // /MIUI/EMUI 回前台只发 resume 不发 visibilitychange），两路都触发时幂等。
   onAppResume(() => {
     try { state.player?.reconcilePaused?.() } catch (_) {}
+    // 跨天回前台：先按自然日结算昨夜的计时（绝不把残留算进今天配额），再重判闸门
+    flush().catch(() => {})
+    // 到点自停时弹出的「家长确认」若隔夜还留着，自动取消，避免第二天被昨天的弹窗卡住
+    const lock = $('#lock')
+    if (lock?.dataset.day && lock.dataset.day !== todayKey()) $('#lockCancel')?.click()
     // 回前台对账（0.17.0 任务3）：Wi-Fi 下顺手补当前集+下一集的离线缓存
     import('./lib/autocache.js').then(m => m.autoCacheTick()).catch(() => {})
   })

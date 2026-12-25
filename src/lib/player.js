@@ -533,21 +533,26 @@ export class BookPlayer {
     return this._enqueue(async () => {
       this._wantPlaying = false
       this._starting = false
-      if (this.isNativeEngine) await NativeAudio.pause({ assetId: this._assetId(this.trackIndex) })
-      else if (this._audio) this._audio.pause()
-      this.playing = false
-      this.buffering = false
-      this.onState({ state: 'paused', isPlaying: false })
-      this._stopWebTicker()
-      // ⚠️ 暂停后必须放弃音频焦点（Android）：插件握着焦点时，别的 App 用完
-      // 释放焦点会回调 GAIN → 插件自动 resume = 幽灵出声（老板 2026-09-20 报）。
-      // 放在 pause 之后（先真停再放焦点，避免中间空档别的 App 抢不到）。
-      // 不 await 阻塞后续：失败也不影响暂停这件事。
-      BookPlayer.releaseAudioFocus().catch(() => {})
-      // 暂停 = 用户明确停下的位置，立刻回写 ABS。
-      // 之前只靠 10s 节流 + complete/finish，"听完这集前的暂停"会把
-      // 最后几秒漏在服务端外面，恢复时就贴着集尾（见 load 的结尾贴齐）。
-      this._syncProgress(true)
+      try {
+        if (this.isNativeEngine) await NativeAudio.pause({ assetId: this._assetId(this.trackIndex) })
+        else if (this._audio) this._audio.pause()
+      } finally {
+        // 原生 pause 抛错也必须发 paused 状态：否则 app.js 的 stopListening()
+        // 不会执行，stats.js 的 cur 会一直活着跨夜写虚假时长。
+        this.playing = false
+        this.buffering = false
+        this.onState({ state: 'paused', isPlaying: false })
+        this._stopWebTicker()
+        // ⚠️ 暂停后必须放弃音频焦点（Android）：插件握着焦点时，别的 App 用完
+        // 释放焦点会回调 GAIN → 插件自动 resume = 幽灵出声（老板 2026-09-20 报）。
+        // 放在 pause 之后（先真停再放焦点，避免中间空档别的 App 抢不到）。
+        // 不 await 阻塞后续：失败也不影响暂停这件事。
+        BookPlayer.releaseAudioFocus().catch(() => {})
+        // 暂停 = 用户明确停下的位置，立刻回写 ABS。
+        // 之前只靠 10s 节流 + complete/finish，"听完这集前的暂停"会把
+        // 最后几秒漏在服务端外面，恢复时就贴着集尾（见 load 的结尾贴齐）。
+        this._syncProgress(true)
+      }
     })
   }
 
