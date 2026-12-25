@@ -102,6 +102,9 @@ jobs:
       - name: Multi-source hub (ABS/ND isolation)
         run: node scripts/test-multisource.mjs
 
+      - name: ABS 3.x login + token refresh (accessToken/refreshToken rotation)
+        run: node scripts/test-abs3-login.mjs
+
       - name: Round-2 UI (back stack, terms, grouped search, album detail)
         run: python3 scripts/ui-round2.py
 
@@ -286,6 +289,9 @@ jobs:
 
       - name: Multi-source hub (ABS/ND isolation)
         run: node scripts/test-multisource.mjs
+
+      - name: ABS 3.x login + token refresh (accessToken/refreshToken rotation)
+        run: node scripts/test-abs3-login.mjs
 
       - name: Round-2 UI (back stack, terms, grouped search, album detail)
         run: python3 scripts/ui-round2.py

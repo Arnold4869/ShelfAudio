@@ -80,13 +80,25 @@ export class AbsApi {
   constructor() {
     this.baseUrl = ''
     this.token = ''
+    /**
+     * refresh token（ABS 3.x 新增）。
+     * 3.x 的 access token 默认只有 1 小时有效期，且 /auth/refresh 会**轮换** refresh token
+     * —— 必须每次都存新的，旧的只在 10 分钟宽限期内可用。2.x 没有这个字段（空串）。
+     */
+    this.refreshToken = ''
     this.user = null
+    /** 并发续期去重：多个请求同时撞过期时只发一次 /auth/refresh */
+    this._refreshing = null
+    /** 续期成功后由上层挂的回调，把轮换后的 token 落盘（见 servers.js） */
+    this._onTokens = null
   }
 
-  configure(baseUrl, token) {
+  configure(baseUrl, token, refreshToken) {
     this.baseUrl = (baseUrl || '').replace(/\/+$/, '')
     if (!/^https?:\/\//.test(this.baseUrl)) throw new Error('服务器地址要以 http:// 或 https:// 开头')
     this.token = token || ''
+    // 传 undefined 表示「不动现有 refreshToken」（换 baseUrl 之外的老调用点兼容）
+    if (refreshToken !== undefined) this.refreshToken = refreshToken || ''
   }
 
   get ready() {
@@ -94,7 +106,7 @@ export class AbsApi {
   }
 
   // ---- 底层请求 ----
-  async _fetch(path, { method = 'GET', body, query, raw = false, timeout = DEFAULT_TIMEOUT } = {}) {
+  async _fetch(path, { method = 'GET', body, query, raw = false, timeout = DEFAULT_TIMEOUT, _retried = false } = {}) {
     if (!this.baseUrl) throw new Error('未配置服务器地址')
     let url = this.baseUrl + path
     const params = new URLSearchParams(query || {})
@@ -123,6 +135,13 @@ export class AbsApi {
     if (res.status === 401) {
       // 登录接口自己处理 401（"用户名或密码不对"），这里只处理已登录后的失效
       if (/^\/login/.test(path)) return null
+      // ABS 3.x：access token 1 小时过期 → 先尝试用 refresh token 静默续期再重试一次。
+      // 2.x 没有 refresh token，_refresh() 直接返回 false，落到下面的"请重新登录"。
+      // /auth/refresh 自身 401 说明 refresh token 也失效了，不能再递归续期。
+      if (!_retried && !/^\/auth\/refresh/.test(path) && this.refreshToken) {
+        const ok = await this._refresh()
+        if (ok) return await this._fetch(path, { method, body, query, raw, timeout, _retried: true })
+      }
       throw new Error('登录已失效，请重新登录')
     }
     if (!res.ok) {
@@ -159,6 +178,40 @@ export class AbsApi {
     return await readBody(res)
   }
 
+  /**
+   * 用 refresh token 换新 access token（ABS 3.x）。
+   * 3.x 会**轮换** refresh token，响应里给的是新的，必须覆盖保存。
+   * @returns {Promise<boolean>} 成功 true；失败 false（调用方落到"请重新登录"）
+   */
+  async _refresh() {
+    // 并发去重：同时有 N 个请求撞 401 时，只发一次 /auth/refresh
+    if (this._refreshing) return this._refreshing
+    this._refreshing = (async () => {
+      try {
+        const res = await request(this.baseUrl + '/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-refresh-token': this.refreshToken },
+          timeout: DEFAULT_TIMEOUT,
+        })
+        if (!res.ok) return false
+        const d = await readBody(res)
+        const at = d?.user?.accessToken
+        if (!at) return false
+        this.token = at
+        // 带 x-refresh-token 头请求时服务端会把轮换后的新 refreshToken 一起返回
+        if (d?.user?.refreshToken) this.refreshToken = d.user.refreshToken
+        if (d?.user) this.user = d.user
+        try { this._onTokens && this._onTokens(this.token, this.refreshToken) } catch (_) {}
+        return true
+      } catch (_) {
+        return false
+      } finally {
+        this._refreshing = null
+      }
+    })()
+    return this._refreshing
+  }
+
   async login(origin, username, password) {
     const base = (origin || '').replace(/\/+$/, '')
     if (!/^https?:\/\//.test(base)) throw new Error('服务器地址要以 http:// 或 https:// 开头')
@@ -169,7 +222,12 @@ export class AbsApi {
     try {
       res = await request(base + '/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // ABS 3.x：不带这个头就只给 accessToken（refresh token 走 Set-Cookie），
+          // 而 WebView 的原生 HTTP 层不会替我们保存 cookie → 必须显式要回 refresh token。
+          'x-return-tokens': 'true',
+        },
         data: { username, password },
       })
     } catch (e) {
@@ -178,9 +236,11 @@ export class AbsApi {
     if (res.status === 401) throw new Error('用户名或密码不对')
     if (!res.ok) throw new Error('登录失败 HTTP ' + res.status + (errText(res) ? '：' + errText(res) : ''))
     const data = await readBody(res)
-    const token = data?.user?.token
+    // ABS 2.x 给 user.token；3.x 移除了它，只给 user.accessToken（access 1 小时过期）
+    // + user.refreshToken（仅在带 x-return-tokens: true 时）。两代都兼容。
+    const token = data?.user?.accessToken || data?.user?.token
     if (!token) throw new Error('登录响应里没有 token')
-    this.configure(base, token)
+    this.configure(base, token, data?.user?.refreshToken || '')
     this.user = data.user
     return data.user
   }

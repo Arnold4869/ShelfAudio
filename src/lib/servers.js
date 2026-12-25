@@ -43,6 +43,18 @@ class ServerHub {
   }
 
   // ---------------- 登录状态 ----------------
+  /**
+   * 把 ABS 客户端里最新的 token 落盘。
+   * ABS 3.x 的 access token 1 小时过期、refresh token 每次续期都会轮换，
+   * 不落盘的话重启 App 就拿着过期 access token + 已作废旧 refresh token → 被踢回登录页。
+   */
+  async _persistAbsTokens() {
+    try {
+      await store.set(CONFIG_KEYS.token, this.abs.token)
+      await store.set(CONFIG_KEYS.absRefreshToken, this.abs.refreshToken || '')
+    } catch (_) {}
+  }
+
   /** 已登录的源列表（顺序固定：abs 在前） */
   get available() {
     return ['abs', 'nd'].filter(k => this.loggedIn[k])
@@ -75,8 +87,16 @@ class ServerHub {
     // ABS
     const aServer = await store.get(CONFIG_KEYS.server, '')
     const aToken = await store.get(CONFIG_KEYS.token, '')
+    const aRefresh = await store.get(CONFIG_KEYS.absRefreshToken, '')
     if (aServer && aToken) {
-      try { this.abs.configure(aServer, aToken); this.abs.user = { username: await store.get(CONFIG_KEYS.username, '') }; this.loggedIn.abs = true }
+      try {
+        this.abs.configure(aServer, aToken, aRefresh)
+        this.abs.user = { username: await store.get(CONFIG_KEYS.username, '') }
+        // restore 也要挂续期回调：开机时 access token 可能已过期，
+        // 首个请求触发 _refresh 轮换后必须立刻落盘。
+        this.abs._onTokens = () => { this._persistAbsTokens() }
+        this.loggedIn.abs = true
+      }
       catch (_) { this.loggedIn.abs = false }
     } else this.loggedIn.abs = false
 
@@ -121,8 +141,11 @@ class ServerHub {
     // 语义相同，但那是全仓库唯一的 prototype.method.call 用法，静态工具看不到调用关系。
     const u = await this.abs.login(origin, username, password)
     await store.set(CONFIG_KEYS.server, this.abs.baseUrl)
-    await store.set(CONFIG_KEYS.token, this.abs.token)
     await store.set(CONFIG_KEYS.username, username)
+    await this._persistAbsTokens()
+    // 续期是客户端内部行为（_fetch 撞 401 时自动跑），轮换后的新 token 必须回写，
+    // 否则下次续期拿旧 refresh token → 被 ABS 拒绝 → 用户莫名被踢回登录页。
+    this.abs._onTokens = () => { this._persistAbsTokens() }
     this.loggedIn.abs = true
     await this.setActivePersist('abs')
     return u
@@ -145,6 +168,9 @@ class ServerHub {
     if (src === 'abs') {
       await store.remove(CONFIG_KEYS.server)
       await store.remove(CONFIG_KEYS.token)
+      await store.remove(CONFIG_KEYS.absRefreshToken)
+      this.abs.refreshToken = ''
+      this.abs._onTokens = null
       await store.remove(CONFIG_KEYS.username)
       this.loggedIn.abs = false
       this.abs.baseUrl = ''; this.abs.token = ''

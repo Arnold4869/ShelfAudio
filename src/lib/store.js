@@ -116,6 +116,9 @@ export const store = {
 export const CONFIG_KEYS = {
   server: 'server',
   token: 'token',
+  // ABS 3.x 的 refresh token（access token 1 小时过期，靠它静默续期）。
+  // 每次 /auth/refresh 都会轮换 → 必须每次回写；2.x 下恒为空串。
+  absRefreshToken: 'absRefreshToken',
   username: 'username',
   mode: 'mode',                 // 'kid' | 'adult'
   kidPin: 'kidPin',             // 家长密码（进「家长设置」需要）

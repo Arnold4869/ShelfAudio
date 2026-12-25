@@ -186,6 +186,7 @@ export async function renderAbout(root) {
     await stopCurrent()
     for (const s of [...hub.available]) { try { await hub.logout(s) } catch (_) {} }
     await store.remove(CONFIG_KEYS.token)
+    await store.remove(CONFIG_KEYS.absRefreshToken)
     await store.remove(CONFIG_KEYS.server)
     await store.remove(CONFIG_KEYS.username)
     toast('已退出登录')
