@@ -79,10 +79,11 @@ async function addSeconds(sec, at = cur?.lastAt) {
   if (!cur || !(sec > 0) || at == null) return
   const list = await load()
   const slot = Math.floor(at / SLOT_MS) * SLOT_MS
+  const day = todayKey(at)
   // 同一天、同一本书、同一半小时候的档 → 累加，不再新增记录
-  const hit = list.find(r => r.b === cur.bookId && Math.floor(r.s / SLOT_MS) * SLOT_MS === slot)
+  const hit = list.find(r => r.b === cur.bookId && r.d === day && Math.floor(r.s / SLOT_MS) * SLOT_MS === slot)
   if (hit) hit.sec += sec
-  else list.push({ d: todayKey(at), b: cur.bookId, t: cur.title, s: at, sec })
+  else list.push({ d: day, b: cur.bookId, t: cur.title, s: at, sec })
 }
 
 /** 只结算当前 cur，不进队列（调用方必须持有队列） */
@@ -99,10 +100,11 @@ async function flushUnlocked() {
 export function startListening(bookId, title) {
   if (!bookId) return Promise.resolve()
   return enqueue(async () => {
-    // onState 在播放中会被反复调用（每次状态事件）。同一本书继续播时直接返回：
+    // onState 在播放中会被反复调用（每次状态事件）。同一本书、同一天继续播时直接返回：
     // 既不要重建 record（会重复写盘），也不要动 lastAt ——
     // lastAt 是 tick 计算 delta 的基准，一改就会把基准推后，时长永远累积不上。
-    if (cur && cur.bookId === bookId) return
+    // 跨天则要重建：昨天残留的 cur 不能把昨夜的时间带进今天的会话。
+    if (cur && cur.bookId === bookId && todayKey(cur.lastAt) === todayKey()) return
     await flushUnlocked()
     cur = { bookId, title: title || '未命名', lastAt: Date.now() }
     if (timer) clearInterval(timer)

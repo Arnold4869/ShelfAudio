@@ -224,6 +224,21 @@ async function run() {
      JSON.stringify(yestRecs))
   await S.stopListening()
 
+  console.log("\n=== 10b. 跨夜同书续播（未停表的 cur 不得把昨天带进今天）===")
+  await reset()
+  NOW = at(20, 0)
+  await S.startListening('b', '书')
+  suspend(30 * 60000 + 12 * 3600000)    // 跨夜到次日 08:30，进程没退出、cur 仍在
+  await S.startListening('b', '书')      // 第二天直接点同一本书继续听
+  ok("同书跨天重建计时会话，pending 受控", S.pendingSeconds() <= 60,
+     String(S.pendingSeconds()))
+  advance(30000); await new Promise(r => realSetTimeout(r, 20))
+  const today10b = await S.dayRecords('2026-09-13')
+  ok("今天只记本次实际收听（约 30 秒）",
+     today10b.reduce((s, r) => s + r.sec, 0) >= 25 && today10b.reduce((s, r) => s + r.sec, 0) <= 35,
+     JSON.stringify(today10b))
+  await S.stopListening()
+
   console.log("\n=== 11. 连续跨零点按自然日切分 ===")
   await reset()
   NOW = at(23, 45)
