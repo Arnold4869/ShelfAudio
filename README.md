@@ -6,7 +6,7 @@ ABS 有声书 + Navidrome 音乐双源播放器，iOS + Android 一套代码。
 
 **儿童模式**（默认）
 - 大卡片书架、大圆按钮播放页
-- 语音搜索 / 语音指令（暂停、下一集、大声点…）
+- 语音搜索与语音指令（暂停、下一集、增大音量等）
 - 家长密码保护（切成人模式、进设置都要输）
 
 **成人模式**
@@ -23,8 +23,8 @@ ABS 有声书 + Navidrome 音乐双源播放器，iOS + Android 一套代码。
 - 前端：原生 JS + CSS（无框架），Vite 打包
 - 跨平台：Capacitor 8
 - 播放：`@capgo/capacitor-native-audio`（原生播放器，非 HTML5 audio）
-- 语音：`@capgo/capacitor-speech-recognition`（用系统识别，免费、无需自建服务）
-- Android 后台播放：自建前台服务 `PlaybackService.java`（插件不含此能力，官方文档要求 App 自己管）
+- 语音：`@capgo/capacitor-speech-recognition`（调用系统语音识别，无需自建服务）
+- Android 后台播放：自建前台服务 `PlaybackService.java`（插件不提供该能力，需由 App 自行实现）
 
 ```
 src/
@@ -47,7 +47,7 @@ ios/App/App/Info.plist         # UIBackgroundModes=audio + 麦克风/语音权�
 
 ## 构建
 
-全部在 GitHub Actions 完成（NAS 无 Mac / 无本地 Android SDK）：
+全部在 GitHub Actions 完成，无需本地 Mac 或 Android SDK：
 
 - `.github/workflows/build-android.yml` → `ShelfAudio-<版本>.apk`
 - `.github/workflows/build-ios.yml` → `ShelfAudio-unsigned.ipa`（未签名，Sideloadly 侧载）
@@ -60,10 +60,10 @@ ios/App/App/Info.plist         # UIBackgroundModes=audio + 麦克风/语音权�
 
 1. 装好 App，填服务器地址（局域网填 `http://内网IP:端口`，外网填反代地址）、用户名、密码
 2. 进设置设一个**家长密码**
-3. 娃用儿童模式；你自己切成人模式需输家长密码
+3. 儿童使用儿童模式；切换至成人模式需输入家长密码
 
 ## 已知限制
 
 - iOS 需侧载（免费签名 7 天有效），重装会清本地配置，需重登
-- 倍速在 iOS 有效；Android 是否生效待真机验证（插件 RemoteAudioAsset 未覆写 setRate）
+- 倍速在 iOS 已验证；Android 兼容性待实机验证（插件 `RemoteAudioAsset` 未覆写 `setRate`）
 - 离线下载尚未实现（规划中）
